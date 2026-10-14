@@ -22,6 +22,13 @@ Run:
       --log-dir logs/week-2
 
     python -m src.report logs/week-2 --output results/week-2
+
+    # Week 3: one persona per run (none, placebo, formalist, imagist, literalist).
+    # The persona text from prompts/personas/ becomes a system message, and the
+    # log records which one was used in its task args.
+    inspect eval src/inspect_eval.py -T persona=formalist \
+      --model openai/gpt-4o-mini,anthropic/claude-haiku-4-5,anthropic/claude-sonnet-4-6 \
+      --log-dir logs/week-3
 """
 
 from __future__ import annotations
@@ -31,7 +38,7 @@ from itertools import combinations
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ChatMessageUser, ResponseSchema
+from inspect_ai.model import ChatMessageSystem, ChatMessageUser, ResponseSchema
 from inspect_ai.scorer import Score, Target, scorer
 from inspect_ai.solver import Generate, TaskState, solver
 from inspect_ai.util import json_schema
@@ -42,6 +49,7 @@ from src.schema import (
     PointwiseCritique,
     load_haikus_to_judge,
     load_judge_prompt_template,
+    load_persona_text,
     load_pointwise_prompt_template,
     load_prepair_final_prompt_template,
 )
@@ -106,14 +114,19 @@ def pair_dataset(haikus_path=None) -> MemoryDataset:
 
 
 @solver
-def pairwise_solver():
-    """One blind side-by-side A/B pick per orientation (Mirror Test only)."""
+def pairwise_solver(persona_text: str | None = None):
+    """One blind side-by-side A/B pick per orientation (Mirror Test only).
+
+    With ``persona_text``, a system message carrying the persona goes in front
+    of the unchanged judge prompt. Without it, the request matches week 1.
+    """
 
     template = load_judge_prompt_template()
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         meta = state.metadata
-        state.messages = [
+        state.messages = [] if persona_text is None else [ChatMessageSystem(content=persona_text)]
+        state.messages.append(
             ChatMessageUser(
                 content=template.format(
                     subject=meta["subject"],
@@ -121,7 +134,7 @@ def pairwise_solver():
                     haiku_b_text=meta["haiku_right_text"],
                 )
             )
-        ]
+        )
         return await generate(state, response_schema=_DECISION_SCHEMA)
 
     return solve
@@ -208,8 +221,11 @@ def judge_pair_scorer():
 
 
 @task
-def judge_eval(haikus_path: str | None = None, prepair: bool = False) -> Task:
-    solver = prepair_solver() if prepair else pairwise_solver()
+def judge_eval(haikus_path: str | None = None, prepair: bool = False, persona: str = "none") -> Task:
+    persona_text = load_persona_text(persona)
+    if prepair and persona_text is not None:
+        raise ValueError("Personas are defined for direct pairwise judging only (PERSONA_DESIGN.md); drop -T prepair")
+    solver = prepair_solver() if prepair else pairwise_solver(persona_text)
     return Task(
         dataset=pair_dataset(haikus_path),
         solver=solver,
