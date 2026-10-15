@@ -39,6 +39,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.persona_effects import STEP0_HAIKUS, build_persona_effects, load_haiku_features
+
 SCORER_NAME = "judge_pair_scorer"
 VOTE_COLUMNS = [
     "scenario_id", "judge_model", "pair_id", "author_x", "author_y",
@@ -430,13 +432,22 @@ def write_run_outputs(
         json.dump(_json_ready(summary), f, indent=2, default=str, allow_nan=False)
 
 
-def report_eval_logs(log_path: Path, output_dir: Path) -> dict:
+def report_eval_logs(log_path: Path, output_dir: Path, features_path: Path | None = STEP0_HAIKUS) -> dict:
     paths = _collect_eval_paths(log_path)
     df, protocol = frame_from_eval_paths(paths)
     votes = build_votes(df)
     tables = build_tables(df, votes)
+    effects = None
+    if features_path is not None and Path(features_path).exists():
+        effects = build_persona_effects(df, tables, load_haiku_features(features_path))
+    else:
+        print(f"Skipping persona_effects.csv: no Step 0 features at {features_path}")
     summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
+    if effects is not None:
+        summary["persona_effects"] = effects.to_dict(orient="records")
     write_run_outputs(df, votes, tables, output_dir, summary)
+    if effects is not None:
+        effects.to_csv(output_dir / "persona_effects.csv", index=False)
     return summary
 
 
@@ -444,9 +455,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Report from pairwise judge-eval Inspect log(s)")
     parser.add_argument("log", type=Path, help="Path to a .eval file or directory containing .eval logs")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--features",
+        type=Path,
+        default=STEP0_HAIKUS,
+        help="Per-haiku L1err and cos for the persona_effects logit (default: results/step0/haikus.csv)",
+    )
     args = parser.parse_args(argv)
 
-    summary = report_eval_logs(args.log, args.output)
+    summary = report_eval_logs(args.log, args.output, args.features)
     self_bias = {p: entry["self_bias"] for p, entry in summary["by_persona"].items()}
     print(json.dumps(_json_ready(self_bias), indent=2, default=str, allow_nan=False))
     print(f"Wrote outputs to {args.output}")
