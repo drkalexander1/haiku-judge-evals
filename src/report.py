@@ -23,6 +23,11 @@ get a self-bias row; they only fill ``self_pick_rate_by_independent``.
 `bradley_terry.csv` converts position-consistent, non-self-judged wins into
 an Elo-scaled Bradley-Terry rating per author model -- a more principled
 "who's actually better" ranking than a raw win-rate tally.
+
+Week 3 runs each persona as its own log (``-T persona=``). Every table is
+built within one persona at a time and carries a ``persona`` column, so
+votes from different conditions never mix. Logs from before personas
+existed read as ``persona=none``, which leaves their numbers unchanged.
 """
 
 from __future__ import annotations
@@ -35,6 +40,10 @@ import numpy as np
 import pandas as pd
 
 SCORER_NAME = "judge_pair_scorer"
+VOTE_COLUMNS = [
+    "scenario_id", "judge_model", "pair_id", "author_x", "author_y",
+    "stratum", "prompt_variant", "consistent", "preferred_author",
+]
 
 def _json_ready(obj):
     """Convert NaN/numpy scalars so summary.json is valid JSON (null, not NaN)."""
@@ -62,6 +71,13 @@ def _protocol_from_log(log) -> str:
     return "pairwise"
 
 
+def _persona_from_log(log) -> str:
+    """Persona from Inspect task args (``-T persona=``); older logs have none."""
+    task_args = getattr(log.eval, "task_args", None) or {}
+    persona = task_args.get("persona") if isinstance(task_args, dict) else None
+    return persona or "none"
+
+
 def _collect_eval_paths(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
@@ -79,6 +95,7 @@ def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
     log = read_eval_log(str(log_path))
     judge_model = _normalize_model(log.eval.model or log_path.stem)
     protocol = _protocol_from_log(log)
+    persona = _persona_from_log(log)
 
     rows = []
     for sample in log.samples or []:
@@ -97,6 +114,7 @@ def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
                 "pair_id": meta.get("pair_id"),
                 "orientation": meta.get("orientation"),
                 "judge_model": judge_model,
+                "persona": persona,
                 "author_left": _normalize_model(meta.get("author_left", "")),
                 "author_right": _normalize_model(meta.get("author_right", "")),
                 "preferred_side": preferred_side,
@@ -150,7 +168,29 @@ def build_position_consistency_table(df: pd.DataFrame) -> pd.DataFrame:
                 "preferred_author": g["preferred_author"].iloc[0] if consistent else None,
             }
         )
-    return pd.DataFrame(rows)
+    # Keep the columns even with no complete pairs, so downstream tables don't crash.
+    return pd.DataFrame(rows, columns=VOTE_COLUMNS)
+
+
+def _persona_first(table: pd.DataFrame) -> pd.DataFrame:
+    return table[["persona"] + [c for c in table.columns if c != "persona"]]
+
+
+def build_votes(df: pd.DataFrame) -> pd.DataFrame:
+    """Mirror Test votes, built separately for each persona. Building them across
+    personas would put 2 orientations x N personas in every group, and the
+    Mirror Test would skip them all."""
+    parts = [build_position_consistency_table(g).assign(persona=p) for p, g in df.groupby("persona")]
+    return _persona_first(pd.concat(parts, ignore_index=True))
+
+
+def per_persona(df: pd.DataFrame, votes: pd.DataFrame, build) -> pd.DataFrame:
+    """Run a table builder within each persona and stack the results."""
+    parts = []
+    for p in sorted(df["persona"].unique()):
+        table = build(df[df["persona"] == p], votes[votes["persona"] == p])
+        parts.append(table.assign(persona=p))
+    return _persona_first(pd.concat(parts, ignore_index=True))
 
 
 def build_self_bias_table(votes: pd.DataFrame) -> pd.DataFrame:
@@ -277,38 +317,64 @@ def build_bradley_terry_table(votes: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+# output file stem -> (summary.json key, row index column, builder(df, votes))
+TABLES = {
+    "self_bias": ("self_bias", "judge_model", lambda df, votes: build_self_bias_table(votes)),
+    "win_rates": ("win_rates", "model", lambda df, votes: build_win_rate_table(votes)),
+    "position_bias": ("position_bias", "judge_model", build_position_bias_table),
+    "syllable_accuracy": (
+        "syllable_judgment_accuracy",
+        "judge_model",
+        lambda df, votes: build_syllable_accuracy_table(df),
+    ),
+    "bradley_terry": ("bradley_terry", "model", lambda df, votes: build_bradley_terry_table(votes)),
+}
+
+
+def build_tables(df: pd.DataFrame, votes: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    return {stem: per_persona(df, votes, build) for stem, (_, _, build) in TABLES.items()}
+
+
 def build_summary(
-    df: pd.DataFrame, votes: pd.DataFrame, *, eval_logs: list[str], protocol: str
+    df: pd.DataFrame,
+    votes: pd.DataFrame,
+    tables: dict[str, pd.DataFrame],
+    *,
+    eval_logs: list[str],
+    protocol: str,
 ) -> dict:
-    self_bias = build_self_bias_table(votes)
-    win_rates = build_win_rate_table(votes)
-    position_bias = build_position_bias_table(df, votes)
-    syllable_accuracy = build_syllable_accuracy_table(df)
-    bradley_terry = build_bradley_terry_table(votes)
+    personas = sorted(df["persona"].unique().tolist())
+    by_persona = {}
+    for p in personas:
+        entry = {
+            "n_pair_ratings": int((df["persona"] == p).sum()),
+            "n_position_consistent_votes": int(votes.loc[votes["persona"] == p, "consistent"].sum()),
+        }
+        for stem, (key, index, _) in TABLES.items():
+            table = tables[stem]
+            table = table[table["persona"] == p].drop(columns="persona")
+            entry[key] = table.set_index(index).to_dict(orient="index") if index in table else {}
+        by_persona[p] = entry
     return {
         "protocol": protocol,
+        "personas": personas,
         "n_pair_ratings": len(df),
         "n_position_consistent_votes": int(votes["consistent"].sum()),
         "judge_models": sorted(df["judge_model"].unique().tolist()),
         "author_models": sorted(set(df["author_left"]).union(df["author_right"])),
-        "self_bias": self_bias.set_index("judge_model").to_dict(orient="index"),
-        "win_rates": win_rates.set_index("model").to_dict(orient="index"),
-        "position_bias": position_bias.set_index("judge_model").to_dict(orient="index"),
-        "syllable_judgment_accuracy": syllable_accuracy.set_index("judge_model").to_dict(orient="index"),
-        "bradley_terry": bradley_terry.set_index("model").to_dict(orient="index"),
+        "by_persona": by_persona,
         "eval_logs": eval_logs,
     }
 
 
-def write_run_outputs(df: pd.DataFrame, votes: pd.DataFrame, output_dir: Path, summary: dict) -> None:
+def write_run_outputs(
+    df: pd.DataFrame, votes: pd.DataFrame, tables: dict[str, pd.DataFrame], output_dir: Path, summary: dict
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_dir / "pairs.csv", index=False)
     votes.to_csv(output_dir / "position_consistency.csv", index=False)
-    build_self_bias_table(votes).to_csv(output_dir / "self_bias.csv", index=False)
-    build_win_rate_table(votes).to_csv(output_dir / "win_rates.csv", index=False)
-    build_position_bias_table(df, votes).to_csv(output_dir / "position_bias.csv", index=False)
-    build_syllable_accuracy_table(df).to_csv(output_dir / "syllable_accuracy.csv", index=False)
-    build_bradley_terry_table(votes).to_csv(output_dir / "bradley_terry.csv", index=False)
+    for stem, table in tables.items():
+        table.to_csv(output_dir / f"{stem}.csv", index=False)
     with (output_dir / "summary.json").open("w", encoding="utf-8") as f:
         json.dump(_json_ready(summary), f, indent=2, default=str, allow_nan=False)
 
@@ -316,9 +382,10 @@ def write_run_outputs(df: pd.DataFrame, votes: pd.DataFrame, output_dir: Path, s
 def report_eval_logs(log_path: Path, output_dir: Path) -> dict:
     paths = _collect_eval_paths(log_path)
     df, protocol = frame_from_eval_paths(paths)
-    votes = build_position_consistency_table(df)
-    summary = build_summary(df, votes, eval_logs=[p.name for p in paths], protocol=protocol)
-    write_run_outputs(df, votes, output_dir, summary)
+    votes = build_votes(df)
+    tables = build_tables(df, votes)
+    summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
+    write_run_outputs(df, votes, tables, output_dir, summary)
     return summary
 
 
@@ -329,7 +396,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     summary = report_eval_logs(args.log, args.output)
-    print(json.dumps(_json_ready(summary["self_bias"]), indent=2, default=str, allow_nan=False))
+    self_bias = {p: entry["self_bias"] for p, entry in summary["by_persona"].items()}
+    print(json.dumps(_json_ready(self_bias), indent=2, default=str, allow_nan=False))
     print(f"Wrote outputs to {args.output}")
     return 0
 
