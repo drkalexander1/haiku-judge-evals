@@ -122,6 +122,9 @@ def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
                 "preferred_rating": value.get("preferred_rating"),
                 "syllable_judgment_correct_left": value.get("syllable_judgment_correct_left"),
                 "syllable_judgment_correct_right": value.get("syllable_judgment_correct_right"),
+                # The ground truth each call was graded against (CMU counts since #5).
+                "syllable_perfect_actual_left": meta.get("syllable_perfect_actual_left"),
+                "syllable_perfect_actual_right": meta.get("syllable_perfect_actual_right"),
                 "eval_log": log_path.name,
             }
         )
@@ -263,6 +266,49 @@ def build_syllable_accuracy_table(df: pd.DataFrame) -> pd.DataFrame:
     return long.groupby("judge_model")["correct"].mean().rename("syllable_judgment_accuracy").reset_index()
 
 
+COMPETENCE_COLUMNS = [
+    "judge_model", "n_calls", "said_575_rate",
+    "errors_caught", "errors_total", "catch_rate",
+    "false_flags", "correct_total", "false_flag_rate",
+]
+
+
+def build_syllable_competence_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Syllable competence against the ground truth each call was graded on.
+
+    catch_rate = P(judge says not 5-7-5 | it isn't); false_flag_rate =
+    P(judge says not 5-7-5 | it is). With most of the pool exactly 5-7-5, raw
+    accuracy mostly tracks how often a judge says yes, so these two are the
+    competence measures (PERSONA_DESIGN.md, frozen call 7).
+    """
+    calls = []
+    for side in ("left", "right"):
+        part = df[["judge_model", f"syllable_judgment_correct_{side}", f"syllable_perfect_actual_{side}"]]
+        calls.append(part.set_axis(["judge_model", "correct", "truth"], axis=1))
+    calls = pd.concat(calls, ignore_index=True).dropna(subset=["correct", "truth"])
+
+    rows = []
+    for judge, g in calls.groupby("judge_model"):
+        truth = g["truth"].astype(bool)
+        # correct == 1 means the judge's call matched the truth, so recover the call.
+        said_575 = truth.where(g["correct"] == 1, ~truth)
+        errors, good = ~truth, truth
+        rows.append(
+            {
+                "judge_model": judge,
+                "n_calls": len(g),
+                "said_575_rate": said_575.mean(),
+                "errors_caught": int((~said_575 & errors).sum()),
+                "errors_total": int(errors.sum()),
+                "catch_rate": (~said_575[errors]).mean() if errors.any() else None,
+                "false_flags": int((~said_575 & good).sum()),
+                "correct_total": int(good.sum()),
+                "false_flag_rate": (~said_575[good]).mean() if good.any() else None,
+            }
+        )
+    return pd.DataFrame(rows, columns=COMPETENCE_COLUMNS)
+
+
 def fit_bradley_terry(win_matrix: pd.DataFrame, iterations: int = 1000, tol: float = 1e-8) -> pd.Series:
     """Zermelo/MM algorithm. win_matrix.loc[i, j] = number of times i beat j.
     Returns a per-model strength (mean-normalized to 1, not yet Elo-scaled)."""
@@ -326,6 +372,11 @@ TABLES = {
         "syllable_judgment_accuracy",
         "judge_model",
         lambda df, votes: build_syllable_accuracy_table(df),
+    ),
+    "syllable_competence": (
+        "syllable_competence",
+        "judge_model",
+        lambda df, votes: build_syllable_competence_table(df),
     ),
     "bradley_terry": ("bradley_terry", "model", lambda df, votes: build_bradley_terry_table(votes)),
 }
