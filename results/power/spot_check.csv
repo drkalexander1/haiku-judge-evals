@@ -1,0 +1,5 @@
+judge_model,channel,shift,reps,permutations,power_lrt,power_wald,power_permutation,lrt_agrees_with_permutation
+claude-sonnet-4-6,beta_form,0.0,100,1000,0.07,0.05,0.08,0.97
+claude-sonnet-4-6,beta_form,4.0,100,1000,0.81,0.45,0.66,0.83
+claude-sonnet-4-6,beta_form,-1.75,100,1000,0.78,0.77,0.72,0.88
+claude-sonnet-4-6,beta_topic,8.0,100,1000,0.83,0.83,0.8,0.95
