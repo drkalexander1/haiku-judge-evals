@@ -14,8 +14,10 @@ filter (PERSONA_DESIGN.md, "Revealed-preference weights").
 persona_effects.csv adds each persona's shift vs P0 (persona=none) for the
 same judge, on the betas and on the guardrails.
 
-Point estimates only for now. Intervals, p-values and the handling of
-separated fits are waiting on Daniel's answers on #4.
+The betas are Firth (penalized) estimates, which stay finite when the plain
+fit separates. The plain fit is kept alongside, with a flag for the cells
+where it separates (PERSONA_DESIGN.md, frozen call 8). Point estimates only
+for now; the bootstrap intervals and permutation p-values come next.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ import warnings
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from firthmodels import detect_separation
+from firthmodels.adapters.statsmodels import FirthLogit
 
 from src.schema import PERSONAS, ROOT
 
@@ -62,13 +66,43 @@ def choice_data(df: pd.DataFrame, features: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
+def design(d: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """The logit's outcome and design matrix (constant first, so columns line up with BETAS)."""
+    X = sm.add_constant(d[["x_form", "x_topic"]].to_numpy(dtype=float), has_constant="add")
+    return d["picked_a"].to_numpy(dtype=float), X
+
+
+def fit_firth(y: np.ndarray, X: np.ndarray):
+    """Firth fit (Wald standard errors only), or None when every pick is on one side:
+    firthmodels needs both outcomes."""
+    if len(np.unique(y)) < 2:
+        return None
+    return FirthLogit(y, X).fit(pl=False)
+
+
+def _attempt(label: str, notes: set[str], fit):
+    """Run one fit, recording its warning and exception class names in notes."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            return fit()
+        except Exception as exc:  # singular design, perfect separation, too few judgments
+            notes.add(f"{label}:{type(exc).__name__}")
+            return None
+        finally:
+            notes.update(f"{label}:{w.category.__name__}" for w in caught)
+
+
 def fit_choice_logit(d: pd.DataFrame) -> dict:
     """Fit the logit for one judge x persona.
 
+    beta0/beta_form/beta_topic are the Firth fit. plain_separated says whether
+    the plain (unpenalized) fit has no finite estimate, and separated_terms
+    names the betas that run off to +/- infinity there. When every pick is on
+    one side, nothing is fit: firthmodels needs both outcomes.
+
     picked_better_form_rate is the share of form-informative judgments (the two
-    haikus differ in L1err) where the judge picked the better-formed one. If it's
-    exactly 0 or 1, the form channel is separated and the plain fit has no finite
-    beta_form, so form_separated flags it.
+    haikus differ in L1err) where the judge picked the better-formed one.
     """
     informative = d[d["x_form"] != 0]
     picked_better_form = informative["picked_a"] == (informative["x_form"] > 0).astype(int)
@@ -76,21 +110,35 @@ def fit_choice_logit(d: pd.DataFrame) -> dict:
         "n_judgments": len(d),
         "n_form_informative": len(informative),
         "picked_better_form_rate": picked_better_form.mean() if len(informative) else np.nan,
-        "form_separated": bool(len(informative) and picked_better_form.nunique() == 1),
         **{b: np.nan for b in BETAS},
         "converged": False,
+        "plain_separated": None,
+        "separated_terms": "",
+        **{f"plain_{b}": np.nan for b in BETAS},
+        "plain_converged": False,
         "fit_note": "",
     }
-    X = sm.add_constant(d[["x_form", "x_topic"]].to_numpy(dtype=float), has_constant="add")
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            result = sm.Logit(d["picked_a"].to_numpy(dtype=float), X).fit(disp=0, maxiter=200)
-        out.update(dict(zip(BETAS, result.params)))
-        out["converged"] = bool(result.mle_retvals.get("converged"))
-        out["fit_note"] = ",".join(sorted({w.category.__name__ for w in caught}))
-    except Exception as exc:  # singular design, perfect separation, too few judgments
-        out["fit_note"] = type(exc).__name__
+    y, X = design(d)
+    if len(np.unique(y)) < 2:
+        out["fit_note"] = "one outcome"
+        return out
+
+    notes: set[str] = set()
+    firth = _attempt("firth", notes, lambda: fit_firth(y, X))
+    if firth is not None:
+        out.update(zip(BETAS, firth.params))
+        out["converged"] = bool(firth.converged)
+    separation = _attempt("separation", notes, lambda: detect_separation(X, y, fit_intercept=False))
+    if separation is not None:
+        out["plain_separated"] = bool(separation.separation)
+        out["separated_terms"] = ",".join(
+            f"{b}{'+' if s > 0 else '-'}" for b, s in zip(BETAS, separation.directions) if s
+        )
+    plain = _attempt("plain", notes, lambda: sm.Logit(y, X).fit(disp=0, maxiter=200))
+    if plain is not None:
+        out.update({f"plain_{b}": v for b, v in zip(BETAS, plain.params)})
+        out["plain_converged"] = bool(plain.mle_retvals.get("converged"))
+    out["fit_note"] = ",".join(sorted(notes))
     return out
 
 
