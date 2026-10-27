@@ -16,8 +16,13 @@ same judge, on the betas and on the guardrails.
 
 The betas are Firth (penalized) estimates, which stay finite when the plain
 fit separates. The plain fit is kept alongside, with a flag for the cells
-where it separates (PERSONA_DESIGN.md, frozen call 8). Point estimates only
-for now; the bootstrap intervals and permutation p-values come next.
+where it separates (PERSONA_DESIGN.md, frozen call 8). Bootstrap intervals
+and permutation p-values are in src/resampling.py (report --resample).
+
+self_bias also comes split into its two rates. Both are measured under the
+same persona, so a judge's delta_self_bias moves if the persona changes its own
+picks of its haikus or the other judges' picks of them, and the split shows
+which.
 """
 
 from __future__ import annotations
@@ -41,6 +46,11 @@ GUARDRAILS = {
     "a_pick_rate": ("position_bias", "a_pick_rate"),
     "flip_rate": ("position_bias", "flip_rate"),
     "self_bias": ("self_bias", "self_bias"),
+}
+# self_bias = self_pick_rate_by_self - self_pick_rate_by_others, reported alongside it
+SELF_BIAS_PARTS = {
+    "self_pick_rate_by_self": ("self_bias", "self_pick_rate_by_self"),
+    "self_pick_rate_by_others": ("self_bias", "self_pick_rate_by_others"),
 }
 BETAS = ["beta0", "beta_form", "beta_topic"]
 
@@ -151,14 +161,14 @@ def build_persona_effects(
         for (judge, persona), g in d.groupby(["judge_model", "persona"])
     ]
     effects = pd.DataFrame(rows)
-    for name, (stem, column) in GUARDRAILS.items():
+    for name, (stem, column) in {**GUARDRAILS, **SELF_BIAS_PARTS}.items():
         table = tables[stem][["persona", "judge_model", column]].rename(columns={column: name})
         effects = effects.merge(table, on=["persona", "judge_model"], how="left")
         effects[name] = pd.to_numeric(effects[name], errors="coerce")
 
     # Shift vs P0 for the same judge. NaN when that judge has no persona=none run.
     baseline = effects[effects["persona"] == "none"].set_index("judge_model")
-    for column in BETAS + list(GUARDRAILS):
+    for column in BETAS + list(GUARDRAILS) + list(SELF_BIAS_PARTS):
         effects[f"delta_{column}"] = effects[column] - effects["judge_model"].map(baseline[column])
 
     order = {p: i for i, p in enumerate(PERSONAS)}

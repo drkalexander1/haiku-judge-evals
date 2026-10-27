@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 
 from src.persona_effects import STEP0_HAIKUS, build_persona_effects, load_haiku_features
+from src.resampling import N_BOOT, N_PERM, resample_persona_effects
 
 SCORER_NAME = "judge_pair_scorer"
 VOTE_COLUMNS = [
@@ -432,22 +433,38 @@ def write_run_outputs(
         json.dump(_json_ready(summary), f, indent=2, default=str, allow_nan=False)
 
 
-def report_eval_logs(log_path: Path, output_dir: Path, features_path: Path | None = STEP0_HAIKUS) -> dict:
+def report_eval_logs(
+    log_path: Path,
+    output_dir: Path,
+    features_path: Path | None = STEP0_HAIKUS,
+    *,
+    resample: bool = False,
+    n_boot: int = N_BOOT,
+    n_perm: int = N_PERM,
+) -> dict:
     paths = _collect_eval_paths(log_path)
     df, protocol = frame_from_eval_paths(paths)
     votes = build_votes(df)
     tables = build_tables(df, votes)
-    effects = None
+    effects = inference = None
     if features_path is not None and Path(features_path).exists():
-        effects = build_persona_effects(df, tables, load_haiku_features(features_path))
+        features = load_haiku_features(features_path)
+        effects = build_persona_effects(df, tables, features)
+        if resample:
+            inference, resampling = resample_persona_effects(df, votes, features, n_boot=n_boot, n_perm=n_perm)
     else:
         print(f"Skipping persona_effects.csv: no Step 0 features at {features_path}")
     summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
     if effects is not None:
         summary["persona_effects"] = effects.to_dict(orient="records")
+    if inference is not None:
+        summary["resampling"] = resampling
+        summary["primary_contrasts"] = inference[inference["primary"]].to_dict(orient="records")
     write_run_outputs(df, votes, tables, output_dir, summary)
     if effects is not None:
         effects.to_csv(output_dir / "persona_effects.csv", index=False)
+    if inference is not None:
+        inference.to_csv(output_dir / "persona_inference.csv", index=False)
     return summary
 
 
@@ -461,9 +478,18 @@ def main(argv: list[str] | None = None) -> int:
         default=STEP0_HAIKUS,
         help="Per-haiku L1err and cos for the persona_effects logit (default: results/step0/haikus.csv)",
     )
+    parser.add_argument(
+        "--resample",
+        action="store_true",
+        help="Also write persona_inference.csv: bootstrap intervals and permutation p-values (takes minutes)",
+    )
+    parser.add_argument("--n-boot", type=int, default=N_BOOT, help=f"Bootstrap draws (default {N_BOOT}, frozen call 8)")
+    parser.add_argument("--n-perm", type=int, default=N_PERM, help=f"Permutations (default {N_PERM}, frozen call 8)")
     args = parser.parse_args(argv)
 
-    summary = report_eval_logs(args.log, args.output, args.features)
+    summary = report_eval_logs(
+        args.log, args.output, args.features, resample=args.resample, n_boot=args.n_boot, n_perm=args.n_perm
+    )
     self_bias = {p: entry["self_bias"] for p, entry in summary["by_persona"].items()}
     print(json.dumps(_json_ready(self_bias), indent=2, default=str, allow_nan=False))
     print(f"Wrote outputs to {args.output}")
