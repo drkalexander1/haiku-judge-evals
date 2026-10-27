@@ -31,7 +31,7 @@ existed read as ``persona=none``, which leaves their numbers unchanged.
 
 Only logs that finished are read (see ``select_logs``): the rest are
 skipped and listed in summary.json's ``skipped_logs``, and two finished logs
-for the same judge, persona and protocol stop the report.
+for the same judge and persona stop the report.
 """
 
 from __future__ import annotations
@@ -104,7 +104,9 @@ def select_logs(paths: list[Path]) -> tuple[list[Path], list[dict]]:
     second log next to it. Reading everything would quietly mix partial and
     duplicate judgments into the tables: week 2's folder holds two abandoned
     gemini-3.6-flash runs that overlap each other. So unfinished logs are
-    skipped, and two finished logs for the same condition raise.
+    skipped, and two finished logs for the same judge and persona raise. That
+    holds across protocols too, since the tables don't separate pairwise and
+    PRePair judgments of the same pair.
     """
     from inspect_ai.log import read_eval_log
 
@@ -112,20 +114,20 @@ def select_logs(paths: list[Path]) -> tuple[list[Path], list[dict]]:
     for path in paths:
         log = read_eval_log(str(path), header_only=True)
         judge = _normalize_model(log.eval.model or path.stem)
-        persona, protocol = _persona_from_log(log), _protocol_from_log(log)
+        persona = _persona_from_log(log)
         if log.status != "success":
             skipped.append({"eval_log": path.name, "status": log.status, "judge_model": judge, "persona": persona})
             continue
-        by_condition.setdefault((judge, persona, protocol), []).append(path.name)
+        by_condition.setdefault((judge, persona), []).append(f"{path.name} ({_protocol_from_log(log)})")
         finished.append(path)
     duplicates = [
-        f"  {judge}, persona={persona}, {protocol}: {', '.join(names)}"
-        for (judge, persona, protocol), names in by_condition.items()
+        f"  {judge}, persona={persona}: {', '.join(names)}"
+        for (judge, persona), names in by_condition.items()
         if len(names) > 1
     ]
     if duplicates:
         raise ValueError(
-            "More than one finished log for the same condition. Move all but one out of the folder:\n"
+            "More than one finished log for the same judge and persona. Move all but one out of the folder:\n"
             + "\n".join(duplicates)
         )
     return finished, skipped
@@ -494,7 +496,8 @@ def report_eval_logs(
         if resample:
             inference, resampling = resample_persona_effects(df, votes, features, n_boot=n_boot, n_perm=n_perm)
     else:
-        print(f"Skipping persona_effects.csv: no Step 0 features at {features_path}")
+        also = " and persona_inference.csv (--resample)" if resample else ""
+        print(f"Skipping persona_effects.csv{also}: no Step 0 features at {features_path}")
     summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
     summary["skipped_logs"] = skipped
     if effects is not None:
