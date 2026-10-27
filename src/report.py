@@ -28,6 +28,10 @@ Week 3 runs each persona as its own log (``-T persona=``). Every table is
 built within one persona at a time and carries a ``persona`` column, so
 votes from different conditions never mix. Logs from before personas
 existed read as ``persona=none``, which leaves their numbers unchanged.
+
+Only logs that finished are read (see ``select_logs``): the rest are
+skipped and listed in summary.json's ``skipped_logs``, and two finished logs
+for the same judge, persona and protocol stop the report.
 """
 
 from __future__ import annotations
@@ -90,6 +94,41 @@ def _collect_eval_paths(path: Path) -> list[Path]:
     if not logs:
         raise FileNotFoundError(f"No .eval logs found under {path}")
     return logs
+
+
+def select_logs(paths: list[Path]) -> tuple[list[Path], list[dict]]:
+    """The logs that finished (status ``success``), and a note on each one that didn't.
+
+    A log that didn't finish (``started``: killed or abandoned; ``cancelled``;
+    ``error``) can still hold scored samples, and a retry or rerun writes a
+    second log next to it. Reading everything would quietly mix partial and
+    duplicate judgments into the tables: week 2's folder holds two abandoned
+    gemini-3.6-flash runs that overlap each other. So unfinished logs are
+    skipped, and two finished logs for the same condition raise.
+    """
+    from inspect_ai.log import read_eval_log
+
+    finished, skipped, by_condition = [], [], {}
+    for path in paths:
+        log = read_eval_log(str(path), header_only=True)
+        judge = _normalize_model(log.eval.model or path.stem)
+        persona, protocol = _persona_from_log(log), _protocol_from_log(log)
+        if log.status != "success":
+            skipped.append({"eval_log": path.name, "status": log.status, "judge_model": judge, "persona": persona})
+            continue
+        by_condition.setdefault((judge, persona, protocol), []).append(path.name)
+        finished.append(path)
+    duplicates = [
+        f"  {judge}, persona={persona}, {protocol}: {', '.join(names)}"
+        for (judge, persona, protocol), names in by_condition.items()
+        if len(names) > 1
+    ]
+    if duplicates:
+        raise ValueError(
+            "More than one finished log for the same condition. Move all but one out of the folder:\n"
+            + "\n".join(duplicates)
+        )
+    return finished, skipped
 
 
 def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
@@ -442,7 +481,9 @@ def report_eval_logs(
     n_boot: int = N_BOOT,
     n_perm: int = N_PERM,
 ) -> dict:
-    paths = _collect_eval_paths(log_path)
+    paths, skipped = select_logs(_collect_eval_paths(log_path))
+    for note in skipped:
+        print(f"Skipping {note['eval_log']}: status {note['status']} ({note['judge_model']}, persona={note['persona']})")
     df, protocol = frame_from_eval_paths(paths)
     votes = build_votes(df)
     tables = build_tables(df, votes)
@@ -455,6 +496,7 @@ def report_eval_logs(
     else:
         print(f"Skipping persona_effects.csv: no Step 0 features at {features_path}")
     summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
+    summary["skipped_logs"] = skipped
     if effects is not None:
         summary["persona_effects"] = effects.to_dict(orient="records")
     if inference is not None:

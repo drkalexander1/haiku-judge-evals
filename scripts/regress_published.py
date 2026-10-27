@@ -13,7 +13,8 @@ on any difference.
   gitignored, so the logs aren't in the repo: Dan attached them to #7
   (haiku-judge-week-2-logs.zip), and unzipping that into logs/ gives
   logs/week-2/. Only the 4 logs that the published summary.json lists are
-  read. The zip's other 2 are unfinished gemini-3.6-flash runs.
+  read. The zip's other 2 are unfinished gemini-3.6-flash runs, and this
+  also checks that report.select_logs skips them on its own.
 
     python scripts/regress_published.py            # both weeks
     python scripts/regress_published.py --week 2 --logs logs/week-2
@@ -139,7 +140,17 @@ def week2(logs: Path) -> list[str] | None:
         print(f"  SKIPPED: {len(absent)} of the {len(listed)} published logs aren't in {logs} (see this script's docstring)")
         return None
     df, protocol = report.frame_from_eval_paths(paths)
-    return compare_run(WEEK2, df, protocol, [p.name for p in paths], from_logs=True)[0]
+    problems = compare_run(WEEK2, df, protocol, [p.name for p in paths], from_logs=True)[0]
+
+    # report.py's own log selection should land on the same logs from the whole folder.
+    finished, skipped = report.select_logs(report._collect_eval_paths(logs))
+    kept = sorted(p.name for p in finished)
+    if kept != sorted(listed):
+        problems.append(f"select_logs keeps {kept}, not the published logs")
+    statuses = ", ".join(f"{s['judge_model']} {s['status']}" for s in skipped) or "none"
+    print(f"  {'select_logs':22s} keeps the {len(kept)} published logs {'' if kept == sorted(listed) else 'NOT '}"
+          f"and skips {len(skipped)} ({statuses})")
+    return problems
 
 
 def main() -> int:
