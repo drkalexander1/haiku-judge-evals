@@ -53,12 +53,15 @@ VOTE_COLUMNS = [
 ]
 
 def _json_ready(obj):
-    """Convert NaN/numpy scalars so summary.json is valid JSON (null, not NaN)."""
+    """Convert NaN, infinities and numpy scalars so summary.json is valid JSON (null, not NaN or inf).
+
+    An author with no counted wins gets Bradley-Terry strength 0 and Elo -inf, which the CSV keeps.
+    """
     if isinstance(obj, dict):
         return {k: _json_ready(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_json_ready(v) for v in obj]
-    if isinstance(obj, (float, np.floating)) and pd.isna(obj):
+    if isinstance(obj, (float, np.floating)) and not np.isfinite(obj):
         return None
     if isinstance(obj, (np.floating, np.integer)):
         return obj.item()
