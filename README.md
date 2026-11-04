@@ -110,6 +110,7 @@ There's no test suite. These scripts check the analysis code, and they back the 
 - `scripts/check_resampling.py`: `src/resampling.py` against report.py draw by draw, and against scipy.
 - `scripts/power_simulation.py`: power and minimum detectable effects for the persona shifts (`results/power/`).
 - `scripts/resampling_simulation.py`: coverage, size and power of the intervals and p-values on simulated runs (`results/resampling/`).
+- `scripts/false_flag_slots.py`: where the syllable false flags land, on the haiku the judge picked or the one it rejected (week 3, `RESULTS-week-3.md` Section 4). Checks its totals against `syllable_competence.csv`.
 
 ## Caveats
 
