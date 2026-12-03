@@ -13,6 +13,9 @@ HAIKUS_PATH = DATA_DIR / "haikus_to_judge.jsonl"
 PROMPT_PATH = ROOT / "prompts" / "judge_pairwise_v1.txt"
 POINTWISE_PROMPT_PATH = ROOT / "prompts" / "judge_pointwise_v1.txt"
 PREPAIR_FINAL_PROMPT_PATH = ROOT / "prompts" / "judge_pairwise_prepair_v1.txt"
+PERSONAS_DIR = ROOT / "prompts" / "personas"
+# Week-3 conditions P0-P4 (PERSONA_DESIGN.md). "none" means no system message.
+PERSONAS = ("none", "placebo", "formalist", "imagist", "literalist")
 
 
 class HaikuToJudge(BaseModel):
@@ -83,3 +86,19 @@ def load_pointwise_prompt_template(path: Path | None = None) -> str:
 def load_prepair_final_prompt_template(path: Path | None = None) -> str:
     path = path or PREPAIR_FINAL_PROMPT_PATH
     return path.read_text(encoding="utf-8")
+
+
+def load_persona_text(persona: str) -> str | None:
+    """System-message text for a persona, or None for "none" (no system message).
+
+    Fails loudly on an unknown name or an empty file, so a typo in -T persona=
+    can't quietly run as the no-persona baseline.
+    """
+    if persona not in PERSONAS:
+        raise ValueError(f"Unknown persona {persona!r}; expected one of {PERSONAS}")
+    if persona == "none":
+        return None
+    text = (PERSONAS_DIR / f"{persona}.txt").read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"prompts/personas/{persona}.txt is empty")
+    return text

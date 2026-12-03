@@ -1,0 +1,195 @@
+{
+  "seed": 20261023,
+  "reps": 1000,
+  "power": 0.8,
+  "alpha": 0.05,
+  "holm_floor_alpha": 0.005555555555555556,
+  "test": "Firth penalized LRT on the shift (joint fit, design [X, persona * X]); Wald on the shift in power_wald",
+  "baselines_week1_firth": {
+    "claude-haiku-4-5": {
+      "beta0": 0.9174961014158455,
+      "beta_form": 0.8736444663423225,
+      "beta_topic": -4.156964409886609
+    },
+    "claude-sonnet-4-6": {
+      "beta0": 0.49310619723065074,
+      "beta_form": 1.1956961464913498,
+      "beta_topic": -1.5106487899204604
+    },
+    "gpt-4o-mini": {
+      "beta0": -0.5759264507046116,
+      "beta_form": 0.5396845593138417,
+      "beta_topic": -0.21342508681206243
+    }
+  },
+  "false_positive_rate_at_zero_shift": {
+    "claude-haiku-4-5 beta_form": 0.049,
+    "claude-haiku-4-5 beta_topic": 0.054,
+    "claude-sonnet-4-6 beta_form": 0.054,
+    "claude-sonnet-4-6 beta_topic": 0.058,
+    "gpt-4o-mini beta_form": 0.058,
+    "gpt-4o-mini beta_topic": 0.042
+  },
+  "mde": [
+    {
+      "judge_model": "claude-haiku-4-5",
+      "channel": "beta_form",
+      "direction": "up",
+      "baseline": 0.87,
+      "mde": 2.59,
+      "mde_at_holm_floor": NaN
+    },
+    {
+      "judge_model": "claude-haiku-4-5",
+      "channel": "beta_form",
+      "direction": "down",
+      "baseline": 0.87,
+      "mde": 1.88,
+      "mde_at_holm_floor": 2.51
+    },
+    {
+      "judge_model": "claude-haiku-4-5",
+      "channel": "beta_topic",
+      "direction": "up",
+      "baseline": -4.16,
+      "mde": 7.77,
+      "mde_at_holm_floor": 10.2
+    },
+    {
+      "judge_model": "claude-haiku-4-5",
+      "channel": "beta_topic",
+      "direction": "down",
+      "baseline": -4.16,
+      "mde": 9.64,
+      "mde_at_holm_floor": 13.44
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_form",
+      "direction": "up",
+      "baseline": 1.2,
+      "mde": NaN,
+      "mde_at_holm_floor": NaN
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_form",
+      "direction": "down",
+      "baseline": 1.2,
+      "mde": 1.81,
+      "mde_at_holm_floor": 2.41
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_topic",
+      "direction": "up",
+      "baseline": -1.51,
+      "mde": 7.79,
+      "mde_at_holm_floor": 10.45
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_topic",
+      "direction": "down",
+      "baseline": -1.51,
+      "mde": 8.03,
+      "mde_at_holm_floor": 10.81
+    },
+    {
+      "judge_model": "gpt-4o-mini",
+      "channel": "beta_form",
+      "direction": "up",
+      "baseline": 0.54,
+      "mde": 2.38,
+      "mde_at_holm_floor": NaN
+    },
+    {
+      "judge_model": "gpt-4o-mini",
+      "channel": "beta_form",
+      "direction": "down",
+      "baseline": 0.54,
+      "mde": 1.79,
+      "mde_at_holm_floor": 2.48
+    },
+    {
+      "judge_model": "gpt-4o-mini",
+      "channel": "beta_topic",
+      "direction": "up",
+      "baseline": -0.21,
+      "mde": 7.7,
+      "mde_at_holm_floor": 10.56
+    },
+    {
+      "judge_model": "gpt-4o-mini",
+      "channel": "beta_topic",
+      "direction": "down",
+      "baseline": -0.21,
+      "mde": 7.66,
+      "mde_at_holm_floor": 10.29
+    }
+  ],
+  "imagist_erases_form": [
+    {
+      "judge_model": "claude-haiku-4-5",
+      "shift_to_zero": -0.8736444663423225,
+      "power": 0.25291983159451403
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "shift_to_zero": -1.1956961464913498,
+      "power": 0.45529059502815244
+    },
+    {
+      "judge_model": "gpt-4o-mini",
+      "shift_to_zero": -0.5396845593138417,
+      "power": 0.137286441352983
+    }
+  ],
+  "spot_check": [
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_form",
+      "shift": 0.0,
+      "reps": 100,
+      "permutations": 1000,
+      "power_lrt": 0.07,
+      "power_wald": 0.05,
+      "power_permutation": 0.08,
+      "lrt_agrees_with_permutation": 0.97
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_form",
+      "shift": 4.0,
+      "reps": 100,
+      "permutations": 1000,
+      "power_lrt": 0.81,
+      "power_wald": 0.45,
+      "power_permutation": 0.66,
+      "lrt_agrees_with_permutation": 0.83
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_form",
+      "shift": -1.75,
+      "reps": 100,
+      "permutations": 1000,
+      "power_lrt": 0.78,
+      "power_wald": 0.77,
+      "power_permutation": 0.72,
+      "lrt_agrees_with_permutation": 0.88
+    },
+    {
+      "judge_model": "claude-sonnet-4-6",
+      "channel": "beta_topic",
+      "shift": 8.0,
+      "reps": 100,
+      "permutations": 1000,
+      "power_lrt": 0.83,
+      "power_wald": 0.83,
+      "power_permutation": 0.8,
+      "lrt_agrees_with_permutation": 0.95
+    }
+  ],
+  "runtime_seconds": 1231
+}

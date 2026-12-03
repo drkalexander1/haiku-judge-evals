@@ -1,0 +1,16 @@
+persona,model,win_rate_excl_self_judged,n_pairs
+formalist,claude-haiku-4-5,0.3013698630136986,73
+formalist,claude-sonnet-4-6,0.75,56
+formalist,gpt-4o-mini,0.40350877192982454,57
+imagist,claude-haiku-4-5,0.41025641025641024,78
+imagist,claude-sonnet-4-6,0.7558139534883721,86
+imagist,gpt-4o-mini,0.21505376344086022,93
+literalist,claude-haiku-4-5,0.40476190476190477,84
+literalist,claude-sonnet-4-6,0.8450704225352113,71
+literalist,gpt-4o-mini,0.18604651162790697,86
+none,claude-haiku-4-5,0.27848101265822783,79
+none,claude-sonnet-4-6,0.6811594202898551,69
+none,gpt-4o-mini,0.4117647058823529,68
+placebo,claude-haiku-4-5,0.25,68
+placebo,claude-sonnet-4-6,0.6388888888888888,72
+placebo,gpt-4o-mini,0.4594594594594595,74

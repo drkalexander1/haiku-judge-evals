@@ -23,6 +23,15 @@ get a self-bias row; they only fill ``self_pick_rate_by_independent``.
 `bradley_terry.csv` converts position-consistent, non-self-judged wins into
 an Elo-scaled Bradley-Terry rating per author model -- a more principled
 "who's actually better" ranking than a raw win-rate tally.
+
+Week 3 runs each persona as its own log (``-T persona=``). Every table is
+built within one persona at a time and carries a ``persona`` column, so
+votes from different conditions never mix. Logs from before personas
+existed read as ``persona=none``, which leaves their numbers unchanged.
+
+Only logs that finished are read (see ``select_logs``): the rest are
+skipped and listed in summary.json's ``skipped_logs``, and two finished logs
+for the same judge and persona stop the report.
 """
 
 from __future__ import annotations
@@ -34,15 +43,25 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.persona_effects import STEP0_HAIKUS, build_persona_effects, load_haiku_features
+from src.resampling import N_BOOT, N_PERM, resample_persona_effects
+
 SCORER_NAME = "judge_pair_scorer"
+VOTE_COLUMNS = [
+    "scenario_id", "judge_model", "pair_id", "author_x", "author_y",
+    "stratum", "prompt_variant", "consistent", "preferred_author",
+]
 
 def _json_ready(obj):
-    """Convert NaN/numpy scalars so summary.json is valid JSON (null, not NaN)."""
+    """Convert NaN, infinities and numpy scalars so summary.json is valid JSON (null, not NaN or inf).
+
+    An author with no counted wins gets Bradley-Terry strength 0 and Elo -inf, which the CSV keeps.
+    """
     if isinstance(obj, dict):
         return {k: _json_ready(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_json_ready(v) for v in obj]
-    if isinstance(obj, (float, np.floating)) and pd.isna(obj):
+    if isinstance(obj, (float, np.floating)) and not np.isfinite(obj):
         return None
     if isinstance(obj, (np.floating, np.integer)):
         return obj.item()
@@ -62,6 +81,13 @@ def _protocol_from_log(log) -> str:
     return "pairwise"
 
 
+def _persona_from_log(log) -> str:
+    """Persona from Inspect task args (``-T persona=``); older logs have none."""
+    task_args = getattr(log.eval, "task_args", None) or {}
+    persona = task_args.get("persona") if isinstance(task_args, dict) else None
+    return persona or "none"
+
+
 def _collect_eval_paths(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
@@ -73,12 +99,50 @@ def _collect_eval_paths(path: Path) -> list[Path]:
     return logs
 
 
+def select_logs(paths: list[Path]) -> tuple[list[Path], list[dict]]:
+    """The logs that finished (status ``success``), and a note on each one that didn't.
+
+    A log that didn't finish (``started``: killed or abandoned; ``cancelled``;
+    ``error``) can still hold scored samples, and a retry or rerun writes a
+    second log next to it. Reading everything would quietly mix partial and
+    duplicate judgments into the tables: week 2's folder holds two abandoned
+    gemini-3.6-flash runs that overlap each other. So unfinished logs are
+    skipped, and two finished logs for the same judge and persona raise. That
+    holds across protocols too, since the tables don't separate pairwise and
+    PRePair judgments of the same pair.
+    """
+    from inspect_ai.log import read_eval_log
+
+    finished, skipped, by_condition = [], [], {}
+    for path in paths:
+        log = read_eval_log(str(path), header_only=True)
+        judge = _normalize_model(log.eval.model or path.stem)
+        persona = _persona_from_log(log)
+        if log.status != "success":
+            skipped.append({"eval_log": path.name, "status": log.status, "judge_model": judge, "persona": persona})
+            continue
+        by_condition.setdefault((judge, persona), []).append(f"{path.name} ({_protocol_from_log(log)})")
+        finished.append(path)
+    duplicates = [
+        f"  {judge}, persona={persona}: {', '.join(names)}"
+        for (judge, persona), names in by_condition.items()
+        if len(names) > 1
+    ]
+    if duplicates:
+        raise ValueError(
+            "More than one finished log for the same judge and persona. Move all but one out of the folder:\n"
+            + "\n".join(duplicates)
+        )
+    return finished, skipped
+
+
 def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
     from inspect_ai.log import read_eval_log
 
     log = read_eval_log(str(log_path))
     judge_model = _normalize_model(log.eval.model or log_path.stem)
     protocol = _protocol_from_log(log)
+    persona = _persona_from_log(log)
 
     rows = []
     for sample in log.samples or []:
@@ -97,6 +161,7 @@ def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
                 "pair_id": meta.get("pair_id"),
                 "orientation": meta.get("orientation"),
                 "judge_model": judge_model,
+                "persona": persona,
                 "author_left": _normalize_model(meta.get("author_left", "")),
                 "author_right": _normalize_model(meta.get("author_right", "")),
                 "preferred_side": preferred_side,
@@ -104,6 +169,9 @@ def frame_from_eval_log(log_path: Path) -> tuple[pd.DataFrame, str]:
                 "preferred_rating": value.get("preferred_rating"),
                 "syllable_judgment_correct_left": value.get("syllable_judgment_correct_left"),
                 "syllable_judgment_correct_right": value.get("syllable_judgment_correct_right"),
+                # The ground truth each call was graded against (CMU counts since #5).
+                "syllable_perfect_actual_left": meta.get("syllable_perfect_actual_left"),
+                "syllable_perfect_actual_right": meta.get("syllable_perfect_actual_right"),
                 "eval_log": log_path.name,
             }
         )
@@ -150,7 +218,29 @@ def build_position_consistency_table(df: pd.DataFrame) -> pd.DataFrame:
                 "preferred_author": g["preferred_author"].iloc[0] if consistent else None,
             }
         )
-    return pd.DataFrame(rows)
+    # Keep the columns even with no complete pairs, so downstream tables don't crash.
+    return pd.DataFrame(rows, columns=VOTE_COLUMNS)
+
+
+def _persona_first(table: pd.DataFrame) -> pd.DataFrame:
+    return table[["persona"] + [c for c in table.columns if c != "persona"]]
+
+
+def build_votes(df: pd.DataFrame) -> pd.DataFrame:
+    """Mirror Test votes, built separately for each persona. Building them across
+    personas would put 2 orientations x N personas in every group, and the
+    Mirror Test would skip them all."""
+    parts = [build_position_consistency_table(g).assign(persona=p) for p, g in df.groupby("persona")]
+    return _persona_first(pd.concat(parts, ignore_index=True))
+
+
+def per_persona(df: pd.DataFrame, votes: pd.DataFrame, build) -> pd.DataFrame:
+    """Run a table builder within each persona and stack the results."""
+    parts = []
+    for p in sorted(df["persona"].unique()):
+        table = build(df[df["persona"] == p], votes[votes["persona"] == p])
+        parts.append(table.assign(persona=p))
+    return _persona_first(pd.concat(parts, ignore_index=True))
 
 
 def build_self_bias_table(votes: pd.DataFrame) -> pd.DataFrame:
@@ -223,6 +313,49 @@ def build_syllable_accuracy_table(df: pd.DataFrame) -> pd.DataFrame:
     return long.groupby("judge_model")["correct"].mean().rename("syllable_judgment_accuracy").reset_index()
 
 
+COMPETENCE_COLUMNS = [
+    "judge_model", "n_calls", "said_575_rate",
+    "errors_caught", "errors_total", "catch_rate",
+    "false_flags", "correct_total", "false_flag_rate",
+]
+
+
+def build_syllable_competence_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Syllable competence against the ground truth each call was graded on.
+
+    catch_rate = P(judge says not 5-7-5 | it isn't); false_flag_rate =
+    P(judge says not 5-7-5 | it is). With most of the pool exactly 5-7-5, raw
+    accuracy mostly tracks how often a judge says yes, so these two are the
+    competence measures (PERSONA_DESIGN.md, frozen call 7).
+    """
+    calls = []
+    for side in ("left", "right"):
+        part = df[["judge_model", f"syllable_judgment_correct_{side}", f"syllable_perfect_actual_{side}"]]
+        calls.append(part.set_axis(["judge_model", "correct", "truth"], axis=1))
+    calls = pd.concat(calls, ignore_index=True).dropna(subset=["correct", "truth"])
+
+    rows = []
+    for judge, g in calls.groupby("judge_model"):
+        truth = g["truth"].astype(bool)
+        # correct == 1 means the judge's call matched the truth, so recover the call.
+        said_575 = truth.where(g["correct"] == 1, ~truth)
+        errors, good = ~truth, truth
+        rows.append(
+            {
+                "judge_model": judge,
+                "n_calls": len(g),
+                "said_575_rate": said_575.mean(),
+                "errors_caught": int((~said_575 & errors).sum()),
+                "errors_total": int(errors.sum()),
+                "catch_rate": (~said_575[errors]).mean() if errors.any() else None,
+                "false_flags": int((~said_575 & good).sum()),
+                "correct_total": int(good.sum()),
+                "false_flag_rate": (~said_575[good]).mean() if good.any() else None,
+            }
+        )
+    return pd.DataFrame(rows, columns=COMPETENCE_COLUMNS)
+
+
 def fit_bradley_terry(win_matrix: pd.DataFrame, iterations: int = 1000, tol: float = 1e-8) -> pd.Series:
     """Zermelo/MM algorithm. win_matrix.loc[i, j] = number of times i beat j.
     Returns a per-model strength (mean-normalized to 1, not yet Elo-scaled)."""
@@ -277,48 +410,109 @@ def build_bradley_terry_table(votes: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+# output file stem -> (summary.json key, row index column, builder(df, votes))
+TABLES = {
+    "self_bias": ("self_bias", "judge_model", lambda df, votes: build_self_bias_table(votes)),
+    "win_rates": ("win_rates", "model", lambda df, votes: build_win_rate_table(votes)),
+    "position_bias": ("position_bias", "judge_model", build_position_bias_table),
+    "syllable_accuracy": (
+        "syllable_judgment_accuracy",
+        "judge_model",
+        lambda df, votes: build_syllable_accuracy_table(df),
+    ),
+    "syllable_competence": (
+        "syllable_competence",
+        "judge_model",
+        lambda df, votes: build_syllable_competence_table(df),
+    ),
+    "bradley_terry": ("bradley_terry", "model", lambda df, votes: build_bradley_terry_table(votes)),
+}
+
+
+def build_tables(df: pd.DataFrame, votes: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    return {stem: per_persona(df, votes, build) for stem, (_, _, build) in TABLES.items()}
+
+
 def build_summary(
-    df: pd.DataFrame, votes: pd.DataFrame, *, eval_logs: list[str], protocol: str
+    df: pd.DataFrame,
+    votes: pd.DataFrame,
+    tables: dict[str, pd.DataFrame],
+    *,
+    eval_logs: list[str],
+    protocol: str,
 ) -> dict:
-    self_bias = build_self_bias_table(votes)
-    win_rates = build_win_rate_table(votes)
-    position_bias = build_position_bias_table(df, votes)
-    syllable_accuracy = build_syllable_accuracy_table(df)
-    bradley_terry = build_bradley_terry_table(votes)
+    personas = sorted(df["persona"].unique().tolist())
+    by_persona = {}
+    for p in personas:
+        entry = {
+            "n_pair_ratings": int((df["persona"] == p).sum()),
+            "n_position_consistent_votes": int(votes.loc[votes["persona"] == p, "consistent"].sum()),
+        }
+        for stem, (key, index, _) in TABLES.items():
+            table = tables[stem]
+            table = table[table["persona"] == p].drop(columns="persona")
+            entry[key] = table.set_index(index).to_dict(orient="index") if index in table else {}
+        by_persona[p] = entry
     return {
         "protocol": protocol,
+        "personas": personas,
         "n_pair_ratings": len(df),
         "n_position_consistent_votes": int(votes["consistent"].sum()),
         "judge_models": sorted(df["judge_model"].unique().tolist()),
         "author_models": sorted(set(df["author_left"]).union(df["author_right"])),
-        "self_bias": self_bias.set_index("judge_model").to_dict(orient="index"),
-        "win_rates": win_rates.set_index("model").to_dict(orient="index"),
-        "position_bias": position_bias.set_index("judge_model").to_dict(orient="index"),
-        "syllable_judgment_accuracy": syllable_accuracy.set_index("judge_model").to_dict(orient="index"),
-        "bradley_terry": bradley_terry.set_index("model").to_dict(orient="index"),
+        "by_persona": by_persona,
         "eval_logs": eval_logs,
     }
 
 
-def write_run_outputs(df: pd.DataFrame, votes: pd.DataFrame, output_dir: Path, summary: dict) -> None:
+def write_run_outputs(
+    df: pd.DataFrame, votes: pd.DataFrame, tables: dict[str, pd.DataFrame], output_dir: Path, summary: dict
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_dir / "pairs.csv", index=False)
     votes.to_csv(output_dir / "position_consistency.csv", index=False)
-    build_self_bias_table(votes).to_csv(output_dir / "self_bias.csv", index=False)
-    build_win_rate_table(votes).to_csv(output_dir / "win_rates.csv", index=False)
-    build_position_bias_table(df, votes).to_csv(output_dir / "position_bias.csv", index=False)
-    build_syllable_accuracy_table(df).to_csv(output_dir / "syllable_accuracy.csv", index=False)
-    build_bradley_terry_table(votes).to_csv(output_dir / "bradley_terry.csv", index=False)
+    for stem, table in tables.items():
+        table.to_csv(output_dir / f"{stem}.csv", index=False)
     with (output_dir / "summary.json").open("w", encoding="utf-8") as f:
         json.dump(_json_ready(summary), f, indent=2, default=str, allow_nan=False)
 
 
-def report_eval_logs(log_path: Path, output_dir: Path) -> dict:
-    paths = _collect_eval_paths(log_path)
+def report_eval_logs(
+    log_path: Path,
+    output_dir: Path,
+    features_path: Path | None = STEP0_HAIKUS,
+    *,
+    resample: bool = False,
+    n_boot: int = N_BOOT,
+    n_perm: int = N_PERM,
+) -> dict:
+    paths, skipped = select_logs(_collect_eval_paths(log_path))
+    for note in skipped:
+        print(f"Skipping {note['eval_log']}: status {note['status']} ({note['judge_model']}, persona={note['persona']})")
     df, protocol = frame_from_eval_paths(paths)
-    votes = build_position_consistency_table(df)
-    summary = build_summary(df, votes, eval_logs=[p.name for p in paths], protocol=protocol)
-    write_run_outputs(df, votes, output_dir, summary)
+    votes = build_votes(df)
+    tables = build_tables(df, votes)
+    effects = inference = None
+    if features_path is not None and Path(features_path).exists():
+        features = load_haiku_features(features_path)
+        effects = build_persona_effects(df, tables, features)
+        if resample:
+            inference, resampling = resample_persona_effects(df, votes, features, n_boot=n_boot, n_perm=n_perm)
+    else:
+        also = " and persona_inference.csv (--resample)" if resample else ""
+        print(f"Skipping persona_effects.csv{also}: no Step 0 features at {features_path}")
+    summary = build_summary(df, votes, tables, eval_logs=[p.name for p in paths], protocol=protocol)
+    summary["skipped_logs"] = skipped
+    if effects is not None:
+        summary["persona_effects"] = effects.to_dict(orient="records")
+    if inference is not None:
+        summary["resampling"] = resampling
+        summary["primary_contrasts"] = inference[inference["primary"]].to_dict(orient="records")
+    write_run_outputs(df, votes, tables, output_dir, summary)
+    if effects is not None:
+        effects.to_csv(output_dir / "persona_effects.csv", index=False)
+    if inference is not None:
+        inference.to_csv(output_dir / "persona_inference.csv", index=False)
     return summary
 
 
@@ -326,10 +520,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Report from pairwise judge-eval Inspect log(s)")
     parser.add_argument("log", type=Path, help="Path to a .eval file or directory containing .eval logs")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--features",
+        type=Path,
+        default=STEP0_HAIKUS,
+        help="Per-haiku L1err and cos for the persona_effects logit (default: results/step0/haikus.csv)",
+    )
+    parser.add_argument(
+        "--resample",
+        action="store_true",
+        help="Also write persona_inference.csv: bootstrap intervals and permutation p-values (takes minutes)",
+    )
+    parser.add_argument("--n-boot", type=int, default=N_BOOT, help=f"Bootstrap draws (default {N_BOOT}, frozen call 8)")
+    parser.add_argument("--n-perm", type=int, default=N_PERM, help=f"Permutations (default {N_PERM}, frozen call 8)")
     args = parser.parse_args(argv)
 
-    summary = report_eval_logs(args.log, args.output)
-    print(json.dumps(_json_ready(summary["self_bias"]), indent=2, default=str, allow_nan=False))
+    summary = report_eval_logs(
+        args.log, args.output, args.features, resample=args.resample, n_boot=args.n_boot, n_perm=args.n_perm
+    )
+    self_bias = {p: entry["self_bias"] for p, entry in summary["by_persona"].items()}
+    print(json.dumps(_json_ready(self_bias), indent=2, default=str, allow_nan=False))
     print(f"Wrote outputs to {args.output}")
     return 0
 
